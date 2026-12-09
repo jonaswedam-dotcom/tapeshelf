@@ -1,1 +1,6 @@
 .DS_Store
+ios/Tapeshelf.xcodeproj/
+ios/Tapeshelf/public/
+ios/Tapeshelf/Info.plist
+ios/ShareExtension/Info.plist
+ios/build/

@@ -63,3 +63,9 @@ function png(size) {
 }
 
 for (const s of [32, 180, 192, 512]) { writeFileSync(join(OUT, `icon-${s}.png`), png(s)); console.log(`icon-${s}.png`); }
+
+// iPhone app icon (Xcode asset catalog)
+const IOS = join(dirname(fileURLToPath(import.meta.url)), "..", "ios", "Tapeshelf", "Assets.xcassets", "AppIcon.appiconset");
+mkdirSync(IOS, { recursive: true });
+writeFileSync(join(IOS, "icon-1024.png"), png(1024));
+console.log("ios icon-1024.png");

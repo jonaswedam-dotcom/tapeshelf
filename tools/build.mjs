@@ -2,7 +2,7 @@
 // index.html at the project root stays the single source (it is also the Claude artifact);
 // this wraps it in a full HTML document with the home-screen and offline pieces.
 // Usage: node tools/build.mjs
-import { readFileSync, writeFileSync, mkdirSync, existsSync } from "node:fs";
+import { readFileSync, writeFileSync, mkdirSync, existsSync, rmSync, cpSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -39,7 +39,7 @@ const head = `<meta charset="utf-8">
 </style>`;
 
 const register = `<script>
-  if ("serviceWorker" in navigator) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
+  if ("serviceWorker" in navigator && !(window.Capacitor && window.Capacitor.isNativePlatform && window.Capacitor.isNativePlatform())) addEventListener("load", () => navigator.serviceWorker.register("sw.js").catch(() => {}));
   try { navigator.storage && navigator.storage.persist && navigator.storage.persist(); } catch (e) {}
 </script>`;
 
@@ -112,3 +112,9 @@ self.addEventListener("fetch", e => {
 writeFileSync(join(OUT, "sw.js"), sw);
 writeFileSync(join(OUT, ".nojekyll"), "");
 console.log(`Built docs/ (cache ${version})`);
+
+// The iPhone app bundles the same files (the service worker is skipped there)
+const IOS_PUBLIC = join(ROOT, "ios", "Tapeshelf", "public");
+rmSync(IOS_PUBLIC, { recursive: true, force: true });
+cpSync(OUT, IOS_PUBLIC, { recursive: true, filter: f => !/(\.nojekyll|sw\.js)$/.test(f) });
+console.log("Copied to ios/Tapeshelf/public");
