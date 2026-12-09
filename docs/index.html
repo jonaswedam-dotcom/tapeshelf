@@ -253,7 +253,7 @@ html.kb-open .sheet { padding-bottom: 14px; border-radius: 22px; }
 
 /* grouped lists in sheets (action sheets, pickers) */
 .group { background: var(--surface); border-radius: 14px; overflow: hidden; }
-.group > button, .group > label { display: flex; align-items: center; gap: 14px; width: 100%; min-height: 52px; padding: 0 16px; text-align: left; font-size: 17px; position: relative; cursor: pointer; }
+.group > button, .group > label { box-sizing: border-box; display: flex; align-items: center; gap: 14px; width: 100%; min-height: 52px; padding: 0 16px; text-align: left; font-size: 17px; position: relative; cursor: pointer; }
 .group > button:active, .group > label:active { transform: none; background: var(--surface-2); }
 .group > *:not(:last-child)::after { content: ""; position: absolute; left: 52px; right: 0; bottom: 0; height: 1px; background: var(--line); }
 .group svg { width: 22px; height: 22px; color: var(--accent); flex: none; }
@@ -261,8 +261,18 @@ html.kb-open .sheet { padding-bottom: 14px; border-radius: 22px; }
 .group .t { flex: 1; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .group small { color: var(--muted); font-size: 14px; }
 .group img { width: 34px; height: 34px; border-radius: 7px; object-fit: cover; flex: none; }
-.group .check { width: 22px; height: 22px; color: var(--accent); opacity: 0; }
-.group input:checked ~ .check { opacity: 1; }
+/* selection circle: empty ring, fills with the accent and pops a tick when chosen */
+.group .check { flex: none; width: 26px; height: 26px; border-radius: 50%; border: 2px solid var(--faint); display: grid; place-items: center; transition: background-color .2s ease, border-color .2s ease, transform .35s cubic-bezier(.32,.72,0,1); }
+.group .check svg { width: 15px; height: 15px; color: var(--accent-ink); stroke-width: 3.2; opacity: 0; transform: scale(.4); transition: opacity .15s ease, transform .35s cubic-bezier(.32,.72,0,1); }
+.group input:checked ~ .check { background: var(--accent); border-color: var(--accent); }
+.group input:checked ~ .check svg { opacity: 1; transform: scale(1); }
+.group label:active .check { transform: scale(.88); }
+.group > label { transition: background-color .2s ease; }
+.group > label:has(input:checked) { background: color-mix(in srgb, var(--accent) 13%, var(--surface)); }
+.group > label:has(input:checked) .t { font-weight: 600; }
+.group > label:has(input:checked) img { box-shadow: 0 0 0 2px var(--accent); }
+.group > label:has(input:checked)::after { background: color-mix(in srgb, var(--accent) 18%, var(--line)); }
+@media (prefers-reduced-motion: reduce) { .group .check, .group .check svg, .group > label { transition: none; } }
 .group input[type="checkbox"] { position: absolute; opacity: 0; pointer-events: none; }
 .action-title { text-align: center; padding: 4px 12px 2px; }
 .action-title strong { display: block; font-size: 15px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -1109,7 +1119,10 @@ function openPlAdd(pid) {
     head: head("Add Sounds", "", `<button class="text-btn strong" data-done>Done</button>`),
     body: state.sounds.length ? `<div class="group">${state.sounds.map(s => `<label><input type="checkbox" data-sid="${s.id}" ${p.soundIds.includes(s.id) ? "checked" : ""}><img src="${coverURL(s, 96)}" alt=""><span class="t">${esc(s.name)}</span><small class="mono">${fmt(len(s))}</small><span class="check">${I.check}</span></label>`).join("")}</div>`
       : `<p class="hint" style="text-align:center">Your library is empty. Add a sound first.</p>` }, { label: "Add sounds" });
-  sh.addEventListener("change", e => { const sid = e.target.dataset.sid; if (!sid) return; p.soundIds = e.target.checked ? [...p.soundIds.filter(i => i !== sid), sid] : p.soundIds.filter(i => i !== sid); DB.put("playlists", p); haptic("select"); });
+  const title = sh.querySelector(".sheet-head h2");
+  const count = () => { const n = p.soundIds.filter(id => sound(id)).length; if (title) title.textContent = n ? `${n} Selected` : "Add Sounds"; };
+  count();
+  sh.addEventListener("change", e => { const sid = e.target.dataset.sid; if (!sid) return; p.soundIds = e.target.checked ? [...p.soundIds.filter(i => i !== sid), sid] : p.soundIds.filter(i => i !== sid); DB.put("playlists", p); count(); haptic("select"); });
   sh.querySelector("[data-done]").addEventListener("click", () => { closeSheet(); coverCache.clear(); renderView(); });
 }
 function playlistActions() {
