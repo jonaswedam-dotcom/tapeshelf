@@ -1,15 +1,15 @@
 import Foundation
 
 /// A folder shared by the app and the share extension (an App Group).
-/// The extension drops sounds here; the app picks them up the next time it opens.
+/// Sounds land here as ready-to-play WAV files; the web app reads them by file URL and removes them.
 enum Inbox {
     static let appGroup = "group.com.jonaswedam.tapeshelf"
 
     struct Item: Codable {
         let id: String
         let name: String
-        let ext: String
         let source: String?
+        let via: String?
         let created: Date
     }
 
@@ -20,13 +20,19 @@ enum Inbox {
         return url
     }
 
-    /// Writes the media first and the description last, so the app never sees half a sound.
+    static func fileURL(for id: String) -> URL? { folder?.appendingPathComponent("\(id).wav") }
+
+    /// Decodes the media with Apple's decoder and stores it. The description is written last,
+    /// so the app never sees half a sound. The temporary media file is always deleted.
     @discardableResult
-    static func save(_ sound: FetchedSound) throws -> Item {
-        guard let folder else { throw InboxError.noContainer }
-        let item = Item(id: UUID().uuidString, name: sound.name, ext: sound.ext, source: sound.source, created: Date())
-        try sound.data.write(to: folder.appendingPathComponent("\(item.id).\(item.ext)"), options: .atomic)
-        try JSONEncoder().encode(item).write(to: folder.appendingPathComponent("\(item.id).json"), options: .atomic)
+    static func store(_ media: FetchedMedia) async throws -> Item {
+        defer { try? FileManager.default.removeItem(at: media.file) }
+        guard folder != nil else { throw InboxError.noContainer }
+        let wav = try await AudioConverter.wav(from: media.file)
+        let item = Item(id: UUID().uuidString, name: media.name, source: media.source, via: media.via, created: Date())
+        guard let file = fileURL(for: item.id), let meta = folder?.appendingPathComponent("\(item.id).json") else { throw InboxError.noContainer }
+        try wav.write(to: file, options: .atomic)
+        try JSONEncoder().encode(item).write(to: meta, options: .atomic)
         return item
     }
 
@@ -35,16 +41,14 @@ enum Inbox {
         return files
             .filter { $0.pathExtension == "json" }
             .compactMap { try? JSONDecoder().decode(Item.self, from: Data(contentsOf: $0)) }
+            .filter { fileURL(for: $0.id).map { FileManager.default.fileExists(atPath: $0.path) } ?? false }
             .sorted { $0.created < $1.created }
     }
 
-    static func data(for item: Item) -> Data? {
-        guard let folder else { return nil }
-        return try? Data(contentsOf: folder.appendingPathComponent("\(item.id).\(item.ext)"))
-    }
-
     static func remove(id: String) {
-        guard let folder, let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
+        // ids are UUIDs we created; refuse anything else so a caller can't delete other files
+        guard UUID(uuidString: id) != nil, let folder,
+              let files = try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil) else { return }
         for file in files where file.deletingPathExtension().lastPathComponent == id {
             try? FileManager.default.removeItem(at: file)
         }

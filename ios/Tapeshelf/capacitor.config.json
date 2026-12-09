@@ -3,5 +3,10 @@
   "appName": "Tapeshelf",
   "webDir": "public",
   "backgroundColor": "#100e14",
-  "ios": { "contentInset": "never", "allowsLinkPreview": false, "scrollEnabled": true }
+  "ios": {
+    "contentInset": "never",
+    "allowsLinkPreview": false,
+    "scrollEnabled": true
+  },
+  "packageClassList": []
 }

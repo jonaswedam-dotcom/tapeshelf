@@ -1,10 +1,11 @@
 import Foundation
 
-struct FetchedSound {
-    let data: Data
-    let ext: String
+/// A media file downloaded or shared into the app, still in its original format.
+struct FetchedMedia {
+    let file: URL          // temporary file; the caller deletes it
     let name: String
-    let source: String
+    let source: String     // the link it came from, or "shared file"
+    let via: String        // which version was used, e.g. "tiktok-download", "tiktok-video", "tiktok-sound"
 }
 
 enum FetchError: LocalizedError {
@@ -16,23 +17,25 @@ enum FetchError: LocalizedError {
         case .unavailable: return "This video is private, was removed, or isn't available where you are."
         case .noSound: return "Couldn't find a sound at that link. Try a TikTok video link."
         case .refused(let code): return "The site refused the download (error \(code)). Wait a minute and try again."
-        case .tooBig: return "That video is too long to save as a sound."
+        case .tooBig: return "That video is too big to save as a sound."
         }
     }
 }
 
-/// Turns a shared link into audio. TikTok pages carry the video address in an embedded JSON block;
-/// the video downloads when the request carries the cookies from that page visit, so one
-/// ephemeral session is used for both steps.
+/// Turns a shared link into a media file. TikTok pages carry the video addresses in an embedded
+/// JSON block; the files download when the request carries the cookies from that page visit, so
+/// one ephemeral session is used for every step. Everything streams to disk with a size limit,
+/// so a huge file can't exhaust the share extension's memory.
 final class LinkFetcher {
     static let userAgent = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/18.0 Safari/605.1.15"
     private let session: URLSession
-    private let maxBytes = 80 * 1024 * 1024
+    private let maxMediaBytes = 150 * 1024 * 1024
+    private let maxPageBytes = 8 * 1024 * 1024
 
     init() {
         let config = URLSessionConfiguration.ephemeral
         config.timeoutIntervalForRequest = 25
-        config.timeoutIntervalForResource = 90
+        config.timeoutIntervalForResource = 120
         config.httpAdditionalHeaders = ["User-Agent": Self.userAgent, "Accept-Language": "en-US,en;q=0.9"]
         session = URLSession(configuration: config)
     }
@@ -40,39 +43,45 @@ final class LinkFetcher {
     static func findURL(in text: String) -> URL? {
         let detector = try? NSDataDetector(types: NSTextCheckingResult.CheckingType.link.rawValue)
         let range = NSRange(text.startIndex..., in: text)
-        return detector?.firstMatch(in: text, options: [], range: range)?.url
+        guard let url = detector?.firstMatch(in: text, options: [], range: range)?.url,
+              let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { return nil }
+        return url
     }
 
-    func fetch(_ url: URL) async throws -> FetchedSound {
+    func fetch(_ url: URL) async throws -> FetchedMedia {
         guard let scheme = url.scheme?.lowercased(), scheme == "https" || scheme == "http" else { throw FetchError.notALink }
-        let (data, response) = try await session.data(from: url)
-        let http = response as? HTTPURLResponse
-        if let code = http?.statusCode, code >= 400 { throw FetchError.refused(code) }
-        let type = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let (file, response) = try await get(url, referer: nil, limit: maxMediaBytes)
+        let type = (response.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
         let finalURL = response.url ?? url
 
         // A direct link to a media file
         if type.hasPrefix("audio/") || type.hasPrefix("video/") {
-            guard data.count <= maxBytes else { throw FetchError.tooBig }
             let name = Self.cleanName(finalURL.deletingPathExtension().lastPathComponent)
-            return FetchedSound(data: data, ext: Self.ext(for: type, url: finalURL), name: name, source: url.absoluteString)
+            return FetchedMedia(file: try Self.withExtension(file, Self.ext(for: type, url: finalURL)), name: name, source: url.absoluteString, via: "direct")
         }
 
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size <= maxPageBytes, let data = try? Data(contentsOf: file) else {
+            try? FileManager.default.removeItem(at: file)
+            throw FetchError.noSound
+        }
+        try? FileManager.default.removeItem(at: file)
         let html = String(decoding: data, as: UTF8.self)
-        if finalURL.host?.lowercased().contains("tiktok") == true, let sound = try await tiktok(html: html, source: url) {
-            return sound
+
+        if finalURL.host?.lowercased().contains("tiktok") == true, let media = try await tiktok(html: html, source: url) {
+            return media
         }
         // Other sites that publish their media in Open Graph tags
         if let media = Self.metaContent(html, property: "og:video") ?? Self.metaContent(html, property: "og:audio"),
            let mediaURL = URL(string: media, relativeTo: finalURL)?.absoluteURL {
-            let (bytes, mediaType) = try await download(mediaURL, referer: finalURL)
+            let file = try await download(mediaURL, referer: finalURL)
             let title = Self.metaContent(html, property: "og:title") ?? "Saved sound"
-            return FetchedSound(data: bytes, ext: Self.ext(for: mediaType, url: mediaURL), name: Self.cleanName(title), source: url.absoluteString)
+            return FetchedMedia(file: file, name: Self.cleanName(title), source: url.absoluteString, via: "page-media")
         }
         throw FetchError.noSound
     }
 
-    private func tiktok(html: String, source: URL) async throws -> FetchedSound? {
+    private func tiktok(html: String, source: URL) async throws -> FetchedMedia? {
         guard let json = Self.scriptJSON(html, id: "__UNIVERSAL_DATA_FOR_REHYDRATION__"),
               let scope = json["__DEFAULT_SCOPE__"] as? [String: Any],
               let detail = scope["webapp.video-detail"] as? [String: Any] else { return nil }
@@ -81,27 +90,32 @@ final class LinkFetcher {
 
         let video = item["video"] as? [String: Any] ?? [:]
         let music = item["music"] as? [String: Any] ?? [:]
-        var candidates: [String] = []
-        for key in ["playAddr", "downloadAddr"] {
-            if let s = video[key] as? String, !s.isEmpty { candidates.append(s) }
-        }
+
+        // Best audio first. The download version usually carries 128 kbps stereo AAC; the
+        // playback versions are often 32 kbps HE-AAC. The separate sound file comes last because
+        // it can differ from what the video plays (voice-overs, edits).
+        var candidates: [(String, String)] = []
+        if let s = video["downloadAddr"] as? String, !s.isEmpty { candidates.append((s, "tiktok-download")) }
+        if let s = video["playAddr"] as? String, !s.isEmpty { candidates.append((s, "tiktok-video")) }
         if let rates = video["bitrateInfo"] as? [[String: Any]] {
-            for rate in rates {
-                if let list = (rate["PlayAddr"] as? [String: Any])?["UrlList"] as? [String] { candidates += list }
+            let sorted = rates.sorted { ($0["Bitrate"] as? Int ?? 0) > ($1["Bitrate"] as? Int ?? 0) }
+            for rate in sorted {
+                if let first = ((rate["PlayAddr"] as? [String: Any])?["UrlList"] as? [String])?.first { candidates.append((first, "tiktok-video")) }
             }
         }
-        // Photo posts have no video, only the sound
-        if let s = music["playUrl"] as? String, !s.isEmpty { candidates.append(s) }
+        if let s = music["playUrl"] as? String, !s.isEmpty { candidates.append((s, "tiktok-sound")) }
+        var seen = Set<String>()
+        candidates = candidates.filter { seen.insert($0.0).inserted }
 
         let author = (item["author"] as? [String: Any])?["uniqueId"] as? String
         let name = Self.tiktokName(desc: item["desc"] as? String, music: music["title"] as? String, author: author)
         let referer = URL(string: "https://www.tiktok.com/")!
         var lastError: Error = FetchError.noSound
-        for candidate in candidates {
-            guard let url = URL(string: candidate) else { continue }
+        for (address, via) in candidates {
+            guard let url = URL(string: address) else { continue }
             do {
-                let (bytes, type) = try await download(url, referer: referer)
-                return FetchedSound(data: bytes, ext: Self.ext(for: type, url: url), name: name, source: source.absoluteString)
+                let file = try await download(url, referer: referer)
+                return FetchedMedia(file: file, name: name, source: source.absoluteString, via: via)
             } catch {
                 lastError = error
             }
@@ -109,18 +123,45 @@ final class LinkFetcher {
         throw lastError
     }
 
-    private func download(_ url: URL, referer: URL) async throws -> (Data, String) {
-        var request = URLRequest(url: url)
-        request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer")
-        let (data, response) = try await session.data(for: request)
-        let http = response as? HTTPURLResponse
-        let code = http?.statusCode ?? 0
-        guard (200..<300).contains(code) else { throw FetchError.refused(code) }
-        let type = (http?.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+    /// Downloads a media file to disk, checking status, type and size.
+    private func download(_ url: URL, referer: URL) async throws -> URL {
+        let (file, response) = try await get(url, referer: referer, limit: maxMediaBytes)
+        let type = (response.value(forHTTPHeaderField: "Content-Type") ?? "").lowercased()
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
         let isMedia = type.hasPrefix("video/") || type.hasPrefix("audio/") || type.contains("octet-stream") || type.contains("mp4")
-        guard isMedia, data.count > 4096 else { throw FetchError.noSound }
-        guard data.count <= maxBytes else { throw FetchError.tooBig }
-        return (data, type)
+        guard isMedia, size > 4096 else {
+            try? FileManager.default.removeItem(at: file)
+            throw FetchError.noSound
+        }
+        return try Self.withExtension(file, Self.ext(for: type, url: url))
+    }
+
+    private func get(_ url: URL, referer: URL?, limit: Int) async throws -> (URL, HTTPURLResponse) {
+        var request = URLRequest(url: url)
+        if let referer { request.setValue(referer.absoluteString, forHTTPHeaderField: "Referer") }
+        let (tmp, response) = try await session.download(for: request)
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.moveItem(at: tmp, to: file)
+        guard let http = response as? HTTPURLResponse else {
+            try? FileManager.default.removeItem(at: file)
+            throw FetchError.noSound
+        }
+        guard (200..<300).contains(http.statusCode) else {
+            try? FileManager.default.removeItem(at: file)
+            throw FetchError.refused(http.statusCode)
+        }
+        let size = (try? file.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size <= limit else {
+            try? FileManager.default.removeItem(at: file)
+            throw FetchError.tooBig
+        }
+        return (file, http)
+    }
+
+    private static func withExtension(_ file: URL, _ ext: String) throws -> URL {
+        let target = file.appendingPathExtension(ext)
+        try FileManager.default.moveItem(at: file, to: target)
+        return target
     }
 
     // MARK: - Parsing helpers
@@ -152,16 +193,16 @@ final class LinkFetcher {
         if type.contains("mpeg") { return "mp3" }
         if type.contains("wav") { return "wav" }
         if type.contains("aac") { return "aac" }
-        if type.contains("m4a") || type.contains("x-m4a") { return "m4a" }
+        if type.contains("m4a") { return "m4a" }
         if type.contains("mp4") || type.hasPrefix("video/") { return "mp4" }
         let fromPath = url.pathExtension.lowercased()
-        return fromPath.isEmpty ? "mp4" : fromPath
+        return fromPath.isEmpty || fromPath.count > 5 ? "mp4" : fromPath
     }
 
     static func tiktokName(desc: String?, music: String?, author: String?) -> String {
         let words = (desc ?? "").split(whereSeparator: \.isWhitespace).filter { !$0.hasPrefix("#") && !$0.hasPrefix("@") }
         var name = words.joined(separator: " ").trimmingCharacters(in: .whitespacesAndNewlines)
-        if name.isEmpty, let music, !music.isEmpty, music.lowercased() != "original sound" { name = music }
+        if name.isEmpty, let music, !music.isEmpty, !music.lowercased().hasPrefix("original sound") { name = music }
         if name.isEmpty, let author, !author.isEmpty { name = "Sound by @\(author)" }
         return cleanName(name.isEmpty ? "TikTok sound" : name)
     }
@@ -169,6 +210,6 @@ final class LinkFetcher {
     static func cleanName(_ raw: String) -> String {
         let name = raw.replacingOccurrences(of: "_", with: " ").trimmingCharacters(in: .whitespacesAndNewlines)
         if name.isEmpty { return "Saved sound" }
-        return name.count > 48 ? String(name.prefix(47)) + "…" : name
+        return name.count > 60 ? String(name.prefix(59)) + "…" : name
     }
 }
